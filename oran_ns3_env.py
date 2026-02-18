@@ -17,6 +17,7 @@ import time
 import sys
 import os
 import random
+import csv
 from typing import Dict, List, Tuple, Optional, Union
 from dataclasses import dataclass
 from enum import Enum
@@ -118,8 +119,8 @@ class RewardEngine:
         # ── Weights (AGGRESSIVE MODE — fix passive safety trap) ──
         self.W_TPUT      = 2.0      # DOUBLED: Focus on throughput
         self.W_DELAY_LIN = 0.5      # Linear Delay Penalty
-        self.W_DELAY_BAR = 2.0      # Punish SLA breaches
-        self.W_LOSS      = 5.0      # DOUBLED: Make packet loss very painful
+        self.W_DELAY_BAR = 2.7      # Punish SLA breaches
+        self.W_LOSS      = 2.5      # Increased from 1.0: core stability penalty
         self.W_SE        = 0.15     # Reward robust channel conditions
         self.W_ENERGY    = 0.05     # REDUCED 10x: Let it use max power!
         self.W_LOAD      = 1.0      # Load Balancing
@@ -128,10 +129,10 @@ class RewardEngine:
         self.BIAS        = 1.0      # Survival Bias (Ensures Level 0 is positive)
 
         # ── Thresholds / Normalizers ─────────────────────────────
-        self.T_MAX     = 100.0      # Max Throughput (Mbps)
-        self.D_MAX     = 100.0      # Normalizing Delay (ms)
+        self.T_MAX     = 50.0      # Max Throughput (Mbps)
+        self.D_MAX     = 65.0      # Normalizing Delay (ms)
         self.D_SLA     = 45.0       # Tightened from 60.0: earlier barrier entry
-        self.BETA_LOSS = 5.0        # Steeper from 3.0: exponential loss penalty
+        self.BETA_LOSS = 10.0        # Steeper from 3.0: exponential loss penalty
         self.EPSILON   = 1e-6       # Safe log
         self.Q_MAX     = 500.0      # Tightened from 1000.0: more sensitive queue penalization
 
@@ -273,7 +274,7 @@ class RewardEngine:
         # Soft factor (0.0 to 1.0) based on progress within the level
         soft_factor = min(avg_success / 0.9, 1.0) 
 
-        w_delay_eff = (self.W_DELAY_LIN * soft_factor) if self.level >= 1 else 0.0
+        w_delay_eff = (self.W_DELAY_LIN * soft_factor) if self.level >= 0 else 0.0
         w_queue_eff = (self.W_QUEUE * soft_factor)     if self.level >= 0 else 0.0  # Queue from start
 
         w_loss_eff   = (self.W_LOSS * soft_factor)      if self.level >= 0 else 0.0  # Loss from Level 0 (ALWAYS ON)
@@ -847,6 +848,25 @@ class ORANns3Env(gym.Env):
         self._kpm_log_file = open(self._kpm_log_path, 'w')
         self._kpm_step_counter = 0
         
+        # Reward Component Logger — writes detailed reward breakdown to logs/reward_metrics_X.csv
+        try:
+            self._reward_log_path = f'logs/reward_metrics{suffix}.csv'
+            # Check if file exists to write header only once (though with suffix per env, likely new)
+            file_exists = os.path.isfile(self._reward_log_path) and os.path.getsize(self._reward_log_path) > 0
+            self._reward_log_file = open(self._reward_log_path, 'a', newline='')
+            self._reward_csv_writer = csv.writer(self._reward_log_file)
+            
+            if not file_exists:
+                # Header based on RewardEngine breakdown keys
+                header = ['step', 'reward', 'r_tput', 'r_delay', 'r_loss', 'r_se', 'r_energy', 'r_load', 
+                          'r_queue', 'r_smooth', 'se_avg', 'jains', 'p95_delay', 'avg_throughput', 
+                          'avg_delay', 'avg_loss', 'z_level', 'z_success']
+                self._reward_csv_writer.writerow(header)
+                self._reward_log_file.flush()
+        except Exception as e:
+            print(f"Warning: Failed to initialize reward logger: {e}")
+            self._reward_log_file = None
+        
         # ──────────────────────────────────────────────────────────
         # Cell-Centric State Space  (Enriched Cell Tokens)
         # Each cell gets 12 features: 5 native + 7 aggregated UE stats
@@ -1001,6 +1021,36 @@ class ORANns3Env(gym.Env):
                 'reward': reward,
                 **breakdown,
             })
+            
+            # Log reward components to CSV
+            if self._reward_log_file:
+                try:
+                    row = [
+                        self.current_step,
+                        round(reward, 4),
+                        round(breakdown.get('r_tput', 0), 4),
+                        round(breakdown.get('r_delay', 0), 4),
+                        round(breakdown.get('r_loss', 0), 4),
+                        round(breakdown.get('r_se', 0), 4),
+                        round(breakdown.get('r_energy', 0), 4),
+                        round(breakdown.get('r_load', 0), 4),
+                        round(breakdown.get('r_queue', 0), 4),
+                        round(breakdown.get('r_smooth', 0), 4),
+                        round(breakdown.get('se_avg', 0), 4),
+                        round(breakdown.get('jains', 0), 4),
+                        round(breakdown.get('p95_delay', 0), 2),
+                        round(breakdown.get('avg_throughput', 0), 2),
+                        round(breakdown.get('avg_delay', 0), 2),
+                        round(breakdown.get('avg_loss', 0), 4),
+                        int(breakdown.get('z_level', 0)),
+                        round(breakdown.get('z_success', 0), 4)
+                    ]
+                    self._reward_csv_writer.writerow(row)
+                    # Flush periodically to ensure data is written even if crashed
+                    if self.current_step % 10 == 0:
+                        self._reward_log_file.flush()
+                except Exception:
+                    pass
             
             self.current_step += 1
             terminated = self.current_step >= self.max_steps
@@ -1261,6 +1311,12 @@ class ORANns3Env(gym.Env):
     def close(self):
         """Cleanup ns-3 simulation"""
         self.ns3.stop_simulation()
+        
+        if hasattr(self, '_reward_log_file') and self._reward_log_file:
+            try:
+                self._reward_log_file.close()
+            except:
+                pass
 
 
 # ============================================================================
